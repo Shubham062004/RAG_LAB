@@ -1,3 +1,7 @@
 fastapi>=0.115.0,<1.0.0
 uvicorn[standard]>=0.32.0,<1.0.0
 pydantic-settings>=2.6.0,<3.0.0
+python-multipart>=0.0.20,<1.0.0
+pymupdf>=1.25.0,<3.0.0
+sentence-transformers>=3.0.0,<7.0.0
+chromadb>=1.0.0,<2.0.0
