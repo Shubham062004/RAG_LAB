@@ -1,7 +1,7 @@
 """ChromaDB PersistentClient vector storage and persistent document manifest."""
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 import json
 import logging
@@ -40,10 +40,19 @@ class DocumentRecord:
     created_at: str
     updated_at: str
     total_pages: int = 0
+    processed_pages: int = 0
     extracted_pages: int = 0
+    native_text_pages: int = 0
+    ocr_pages: int = 0
+    failed_pages: int = 0
     empty_pages: int = 0
+    total_extracted_characters: int = 0
     total_chunks: int = 0
     embedded_chunks: int = 0
+    total_embeddings: int = 0
+    indexing_status: str = ""
+    partial_indexing: bool = False
+    page_limit_applied: int | None = None
     warnings: list[str] = field(default_factory=list)
     error_message: str | None = None
 
@@ -88,16 +97,23 @@ class VectorStoreService:
         return self._collection
 
     def _load_manifest(self) -> None:
+        allowed_fields = {f.name for f in fields(DocumentRecord)}
         with self._manifest_lock:
             if not self.manifest_path.exists():
                 self._records = {}
                 return
             try:
                 raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-                self._records = {
-                    doc_id: DocumentRecord(**entry)
-                    for doc_id, entry in raw.items()
-                }
+                loaded: dict[str, DocumentRecord] = {}
+                for doc_id, entry in raw.items():
+                    filtered = {k: v for k, v in entry.items() if k in allowed_fields}
+                    rec = DocumentRecord(**filtered)
+                    if not rec.indexing_status:
+                        rec.indexing_status = rec.status
+                    if rec.total_embeddings == 0 and rec.embedded_chunks > 0:
+                        rec.total_embeddings = rec.embedded_chunks
+                    loaded[doc_id] = rec
+                self._records = loaded
             except Exception as exc:
                 raise RuntimeError(
                     f"Failed to load document manifest at '{self.manifest_path}': {exc}"
@@ -117,10 +133,11 @@ class VectorStoreService:
             for record in self._records.values():
                 if record.status in active_states:
                     record.status = "failed"
+                    record.indexing_status = "failed"
                     record.progress_message = "Interrupted before completion"
                     record.error_message = (
                         "Indexing was interrupted by a server restart before completion. "
-                        "Delete and re-upload this document."
+                        "Retry uploading this document or delete the failed entry."
                     )
                     record.updated_at = _utc_now_iso()
                     interrupted_ids.append(record.document_id)
@@ -130,7 +147,7 @@ class VectorStoreService:
         for doc_id in interrupted_ids:
             self.cleanup_vectors_for_document(doc_id)
 
-    def create_record(
+    def create_or_retry_record(
         self,
         document_id: str,
         filename: str,
@@ -139,27 +156,51 @@ class VectorStoreService:
         stored_path: Path,
         embedding_model: str,
     ) -> DocumentRecord:
-        """Create and persist an initial document record before indexing starts."""
+        """Create a new record, or reset a previously failed record for the same file_hash.
+
+        Reusing a failed record's document_id avoids duplicate manifest entries and cleans up
+        any partial vectors from the failed attempt without touching unrelated documents.
+        """
         self._ensure_initialized()
         now = _utc_now_iso()
+
+        existing_failed_id: str | None = None
+        with self._manifest_lock:
+            for rec in self._records.values():
+                if rec.file_hash == file_hash and rec.status == "failed":
+                    existing_failed_id = rec.document_id
+                    break
+
+        if existing_failed_id is not None:
+            self.cleanup_vectors_for_document(existing_failed_id)
+            effective_doc_id = existing_failed_id
+            logger.info(
+                "Retrying previously failed upload using existing document_id=%s (%s)",
+                effective_doc_id,
+                filename,
+            )
+        else:
+            effective_doc_id = document_id
+
         record = DocumentRecord(
-            document_id=document_id,
+            document_id=effective_doc_id,
             filename=filename,
             file_hash=file_hash,
             file_size_bytes=file_size_bytes,
             file_size_mb=round(file_size_bytes / (1024 * 1024), 2),
             stored_path=str(stored_path),
             status="extracting",
+            indexing_status="extracting",
             progress_percent=5,
-            progress_message="PDF uploaded; starting text extraction",
+            progress_message="PDF uploaded; starting hybrid text/OCR extraction",
             embedding_model=embedding_model,
             created_at=now,
             updated_at=now,
         )
         with self._manifest_lock:
-            self._records[document_id] = record
+            self._records[effective_doc_id] = record
             self._save_manifest_locked()
-        return record
+        return DocumentRecord(**asdict(record))
 
     def update_record(self, document_id: str, **updates) -> DocumentRecord | None:
         """Update fields on an existing document record and flush to disk."""
@@ -169,6 +210,10 @@ class VectorStoreService:
                 return None
             for key, value in updates.items():
                 setattr(record, key, value)
+            if "status" in updates and "indexing_status" not in updates:
+                record.indexing_status = str(updates["status"])
+            if "embedded_chunks" in updates and "total_embeddings" not in updates:
+                record.total_embeddings = int(updates["embedded_chunks"])
             record.updated_at = _utc_now_iso()
             self._save_manifest_locked()
             return DocumentRecord(**asdict(record))
@@ -209,6 +254,7 @@ class VectorStoreService:
                 file_size_mb=0.0,
                 stored_path="",
                 status="completed",
+                indexing_status="completed",
                 progress_percent=100,
                 progress_message="Already indexed in ChromaDB",
                 embedding_model=settings.EMBEDDING_MODEL_NAME,
@@ -303,7 +349,11 @@ class VectorStoreService:
         vector_ids = existing.get("ids") or []
         if vector_ids:
             collection.delete(where={"document_id": document_id})
-            logger.info("Cleaned up %d partial vector(s) for document_id=%s", len(vector_ids), document_id)
+            logger.info(
+                "Cleaned up %d partial vector(s) for document_id=%s",
+                len(vector_ids),
+                document_id,
+            )
         return len(vector_ids)
 
     def total_vectors(self) -> int:
@@ -339,7 +389,8 @@ class VectorStoreService:
                 {
                     "document_id": str(meta.get("document_id", "")),
                     "document": str(meta.get("filename", "")),
-                    "page": int(meta.get("page", 0)),
+                    "page": int(meta.get("page_number", meta.get("page", 0))),
+                    "extraction_method": str(meta.get("extraction_method", "native")),
                     "chunk_id": str(meta.get("chunk_id", ids[idx] if idx < len(ids) else "")),
                     "relevance_score": relevance_score,
                     "content": doc_text,

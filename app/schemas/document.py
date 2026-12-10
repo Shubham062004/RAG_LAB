@@ -12,13 +12,22 @@ class DocumentStatusResponse(BaseModel):
     file_size_bytes: int
     file_size_mb: float
     status: str
+    indexing_status: str
     progress_percent: int = Field(ge=0, le=100)
     progress_message: str
     total_pages: int = 0
+    processed_pages: int = 0
     extracted_pages: int = 0
+    native_text_pages: int = 0
+    ocr_pages: int = 0
+    failed_pages: int = 0
     empty_pages: int = 0
+    total_extracted_characters: int = 0
     total_chunks: int = 0
     embedded_chunks: int = 0
+    total_embeddings: int = 0
+    partial_indexing: bool = False
+    page_limit_applied: int | None = None
     embedding_model: str
     warnings: list[str] = Field(default_factory=list)
     error_message: str | None = None

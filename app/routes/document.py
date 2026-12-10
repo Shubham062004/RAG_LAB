@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 import uuid
 
-from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
@@ -35,6 +35,8 @@ def _record_to_schema(record: DocumentRecord) -> DocumentStatusResponse:
     """Convert internal DocumentRecord dataclass into a Pydantic response model."""
     data = asdict(record)
     data.pop("stored_path", None)
+    if not data.get("indexing_status"):
+        data["indexing_status"] = data["status"]
     return DocumentStatusResponse(**data)
 
 
@@ -43,18 +45,31 @@ def _index_saved_pdf(
     filename: str,
     file_hash: str,
     pdf_path: Path,
+    max_pages_to_process: int,
 ) -> DocumentRecord:
-    """Run CPU-bound extraction, chunking, batch embedding, and ChromaDB persistence."""
+    """Run CPU-bound hybrid extraction, chunking, batch embedding, and ChromaDB persistence."""
     try:
-        def on_extract_progress(page_num: int, total_pages: int) -> None:
-            pct = 5 + int(30 * (page_num / total_pages))
+        def on_extract_progress(
+            page_num: int,
+            pages_to_process: int,
+            native_pages: int,
+            ocr_pages: int,
+            failed_pages: int,
+        ) -> None:
+            pct = 5 + int(30 * (page_num / pages_to_process))
             vector_store_service.update_record(
                 document_id,
                 status="extracting",
+                indexing_status="extracting",
                 progress_percent=pct,
-                progress_message=f"Extracted {page_num}/{total_pages} pages",
-                total_pages=total_pages,
-                extracted_pages=page_num,
+                progress_message=(
+                    f"Extracted {page_num}/{pages_to_process} pages "
+                    f"(native={native_pages}, ocr={ocr_pages}, failed={failed_pages})"
+                ),
+                processed_pages=page_num,
+                native_text_pages=native_pages,
+                ocr_pages=ocr_pages,
+                failed_pages=failed_pages,
             )
 
         extraction = extract_text_from_pdf(
@@ -62,17 +77,31 @@ def _index_saved_pdf(
             document_id=document_id,
             filename=filename,
             min_page_text_chars=settings.MIN_PAGE_TEXT_CHARS,
+            max_pages_to_process=max_pages_to_process,
+            tesseract_cmd=settings.TESSERACT_CMD,
+            ocr_language=settings.OCR_LANGUAGE,
+            ocr_dpi=settings.OCR_DPI,
             on_progress=on_extract_progress,
         )
 
         vector_store_service.update_record(
             document_id,
             status="chunking",
+            indexing_status="chunking",
             progress_percent=40,
-            progress_message=f"Splitting {len(extraction.pages)} extracted pages into chunks",
+            progress_message=(
+                f"Splitting {len(extraction.pages)} extracted page(s) into chunks"
+            ),
             total_pages=extraction.total_pages,
+            processed_pages=extraction.processed_pages,
             extracted_pages=len(extraction.pages),
+            native_text_pages=extraction.native_text_pages,
+            ocr_pages=extraction.ocr_pages,
+            failed_pages=extraction.failed_pages,
             empty_pages=len(extraction.empty_page_numbers),
+            total_extracted_characters=extraction.total_characters,
+            partial_indexing=extraction.partial_indexing,
+            page_limit_applied=extraction.page_limit_applied,
             warnings=extraction.warnings,
         )
 
@@ -91,6 +120,7 @@ def _index_saved_pdf(
         vector_store_service.update_record(
             document_id,
             status="embedding",
+            indexing_status="embedding",
             progress_percent=45,
             progress_message=f"Generating embeddings in batches for {total_chunks} chunks",
             total_chunks=total_chunks,
@@ -101,9 +131,11 @@ def _index_saved_pdf(
             vector_store_service.update_record(
                 document_id,
                 status="embedding",
+                indexing_status="embedding",
                 progress_percent=pct,
                 progress_message=f"Embedded {done}/{total} chunks ({embedding_service.model_name})",
                 embedded_chunks=done,
+                total_embeddings=done,
             )
 
         embeddings = embedding_service.embed_documents(
@@ -111,10 +143,16 @@ def _index_saved_pdf(
             batch_size=settings.EMBEDDING_BATCH_SIZE,
             on_batch_complete=on_embed_progress,
         )
+        if len(embeddings) != total_chunks:
+            raise RuntimeError(
+                f"Embedding count mismatch for '{filename}': "
+                f"expected {total_chunks}, got {len(embeddings)}."
+            )
 
         vector_store_service.update_record(
             document_id,
             status="storing",
+            indexing_status="storing",
             progress_percent=85,
             progress_message=f"Storing {total_chunks} vectors in ChromaDB",
         )
@@ -124,31 +162,68 @@ def _index_saved_pdf(
             vector_store_service.update_record(
                 document_id,
                 status="storing",
+                indexing_status="storing",
                 progress_percent=pct,
                 progress_message=f"Stored {done}/{total} vectors in ChromaDB",
             )
 
-        vector_store_service.add_chunks(
+        stored_count = vector_store_service.add_chunks(
             chunks=chunks,
             embeddings=embeddings,
             batch_size=settings.CHROMA_UPSERT_BATCH_SIZE,
             on_batch_complete=on_store_progress,
         )
+        if stored_count != total_chunks:
+            raise RuntimeError(
+                f"Vector store count mismatch for '{filename}': "
+                f"expected {total_chunks}, stored {stored_count}."
+            )
 
+        completion_prefix = "Partially indexed" if extraction.partial_indexing else "Indexed"
         updated = vector_store_service.update_record(
             document_id,
             status="completed",
+            indexing_status="completed",
             progress_percent=100,
-            progress_message=f"Indexed {total_chunks} chunks from {len(extraction.pages)} pages",
+            progress_message=(
+                f"{completion_prefix} {total_chunks} chunks from "
+                f"{len(extraction.pages)}/{extraction.total_pages} pages "
+                f"(native={extraction.native_text_pages}, ocr={extraction.ocr_pages})"
+            ),
             embedded_chunks=total_chunks,
+            total_embeddings=len(embeddings),
         )
         assert updated is not None
+
+        logger.info(
+            "Indexing complete for document_id=%s (%s): total_pages=%d, processed_pages=%d, "
+            "native_text_pages=%d, ocr_pages=%d, failed_pages=%d, total_extracted_characters=%d, "
+            "total_chunks=%d, total_embeddings=%d, partial_indexing=%s",
+            document_id,
+            filename,
+            updated.total_pages,
+            updated.processed_pages,
+            updated.native_text_pages,
+            updated.ocr_pages,
+            updated.failed_pages,
+            updated.total_extracted_characters,
+            updated.total_chunks,
+            updated.total_embeddings,
+            updated.partial_indexing,
+        )
         return updated
 
-    except (ScannedPDFError, PDFExtractionError):
-        # Remove rejected file and manifest record so user can fix/OCR and retry cleanly.
+    except (ScannedPDFError, PDFExtractionError) as exc:
+        logger.warning("Extraction failed for document_id=%s (%s): %s", document_id, filename, exc)
+        vector_store_service.cleanup_vectors_for_document(document_id)
         pdf_path.unlink(missing_ok=True)
-        vector_store_service.remove_record_only(document_id)
+        vector_store_service.update_record(
+            document_id,
+            status="failed",
+            indexing_status="failed",
+            progress_message="Extraction failed",
+            error_message=str(exc),
+        )
         raise
     except Exception as exc:
         logger.exception("Unexpected error indexing document_id=%s (%s)", document_id, filename)
@@ -157,6 +232,7 @@ def _index_saved_pdf(
         vector_store_service.update_record(
             document_id,
             status="failed",
+            indexing_status="failed",
             progress_message="Indexing failed",
             error_message=str(exc),
         )
@@ -167,10 +243,20 @@ def _index_saved_pdf(
     "/upload",
     response_model=DocumentUploadResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Upload and index a PDF document",
+    summary="Upload and index a PDF document (with OCR fallback)",
 )
-async def upload_document(file: UploadFile = File(...)) -> DocumentUploadResponse:
-    """Stream a PDF to disk, validate size/duplicates, extract text, chunk, embed, and store."""
+async def upload_document(
+    file: UploadFile = File(...),
+    max_pages: int | None = Query(
+        default=None,
+        ge=0,
+        description=(
+            "Optional override for maximum pages to process (0 = process all pages). "
+            "Defaults to MAX_PAGES_TO_PROCESS from configuration."
+        ),
+    ),
+) -> DocumentUploadResponse:
+    """Stream a PDF to disk, validate size/duplicates, extract text (native or OCR), and index."""
     started_at = time.perf_counter()
 
     if not file.filename:
@@ -262,14 +348,9 @@ async def upload_document(file: UploadFile = File(...)) -> DocumentUploadRespons
     finally:
         await file.close()
 
-    logger.info(
-        "Streamed upload '%s' (%.2f MB, document_id=%s)",
-        safe_filename,
-        total_bytes / (1024 * 1024),
-        document_id,
-    )
+    effective_max_pages = settings.MAX_PAGES_TO_PROCESS if max_pages is None else max_pages
 
-    vector_store_service.create_record(
+    record = vector_store_service.create_or_retry_record(
         document_id=document_id,
         filename=safe_filename,
         file_hash=file_hash,
@@ -277,14 +358,24 @@ async def upload_document(file: UploadFile = File(...)) -> DocumentUploadRespons
         stored_path=final_path,
         embedding_model=embedding_service.model_name,
     )
+    active_document_id = record.document_id
+
+    logger.info(
+        "Streamed upload '%s' (%.2f MB, document_id=%s, max_pages=%s)",
+        safe_filename,
+        total_bytes / (1024 * 1024),
+        active_document_id,
+        effective_max_pages if effective_max_pages > 0 else "all",
+    )
 
     try:
         record = await run_in_threadpool(
             _index_saved_pdf,
-            document_id,
+            active_document_id,
             safe_filename,
             file_hash,
             final_path,
+            effective_max_pages,
         )
     except ScannedPDFError as exc:
         raise HTTPException(
@@ -305,13 +396,25 @@ async def upload_document(file: UploadFile = File(...)) -> DocumentUploadRespons
     elapsed = round(time.perf_counter() - started_at, 2)
     payload = asdict(record)
     payload.pop("stored_path", None)
+    if record.partial_indexing:
+        summary_msg = (
+            f"Partially indexed '{record.filename}' (first {record.processed_pages} of "
+            f"{record.total_pages} pages; native={record.native_text_pages}, "
+            f"ocr={record.ocr_pages}, failed={record.failed_pages}) into "
+            f"{record.total_chunks} chunks in {elapsed}s."
+        )
+    else:
+        summary_msg = (
+            f"Successfully indexed '{record.filename}' ({record.processed_pages}/"
+            f"{record.total_pages} pages; native={record.native_text_pages}, "
+            f"ocr={record.ocr_pages}, failed={record.failed_pages}) into "
+            f"{record.total_chunks} chunks in {elapsed}s."
+        )
+
     return DocumentUploadResponse(
         **payload,
         elapsed_seconds=elapsed,
-        message=(
-            f"Successfully indexed '{record.filename}' into {record.total_chunks} chunks "
-            f"across {record.extracted_pages}/{record.total_pages} page(s) in {elapsed}s."
-        ),
+        message=summary_msg,
     )
 
 

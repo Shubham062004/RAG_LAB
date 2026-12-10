@@ -17,7 +17,7 @@ A hands-on, from-scratch **Retrieval-Augmented Generation (RAG)** learning proje
 ```mermaid
 flowchart TD
     subgraph Indexing["1. Indexing Pipeline (Upload Endpoint)"]
-        PDF["Streamed PDF Upload (Size Limit + SHA-256 Check)"] --> Extract["PyMuPDF Extraction (Page Numbers + Scanned/OCR Detection)"]
+        PDF["Streamed PDF Upload (Size Limit + SHA-256 Check)"] --> Extract["Hybrid PDF Extraction (PyMuPDF Native + Tesseract OCR Fallback)"]
         Extract --> Chunk["Manual Text Splitter (Chunk Size + Overlap + Metadata)"]
         Chunk --> EmbedDoc["Batch Embedding (all-MiniLM-L6-v2)"]
         EmbedDoc --> Store["ChromaDB PersistentClient (./chroma_db + Manifest)"]
@@ -71,7 +71,7 @@ RAG_LAB/
 
 - [x] **Stage 1:** Project structure, configuration, and FastAPI startup (`GET /health`)
 - [x] **Stage 2:** Streaming PDF upload (`POST /documents/upload`), duplicate hash detection, size limits, list (`GET /documents`), status (`GET /documents/{document_id}`), and delete (`DELETE /documents/{document_id}`)
-- [x] **Stage 3:** PyMuPDF page-by-page extraction with page number preservation and scanned/OCR detection
+- [x] **Stage 3:** Hybrid PDF extraction (PyMuPDF native text + Tesseract OCR fallback) with page number and extraction method preservation
 - [x] **Stage 4:** Manual overlapping text chunking with `document_id`, `filename`, `page`, and `chunk_id` metadata
 - [x] **Stage 5:** Batch embeddings with shared `all-MiniLM-L6-v2` model
 - [x] **Stage 6:** Persistent ChromaDB storage (`PersistentClient` in `./chroma_db`) across server restarts
@@ -105,6 +105,8 @@ Copy-Item .env.example .env
 Key defaults in `.env.example` (tuned for 100–200 MB PDF collections):
 - `MAX_UPLOAD_SIZE_MB=250`
 - `UPLOAD_STREAM_CHUNK_BYTES=1048576` (1 MB streaming buffer)
+- `MAX_PAGES_TO_PROCESS=3` (safe initial test cap; set to `0` to process all pages)
+- `TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe`, `OCR_LANGUAGE=eng`, `OCR_DPI=200`
 - `CHUNK_SIZE=1000`, `CHUNK_OVERLAP=200`
 - `EMBEDDING_MODEL_NAME=all-MiniLM-L6-v2`, `EMBEDDING_BATCH_SIZE=64`
 - `CHROMA_DB_DIR=chroma_db`, `CHROMA_UPSERT_BATCH_SIZE=500`
@@ -130,8 +132,10 @@ Open `http://127.0.0.1:8000` (automatically redirects to Swagger UI at `/docs`).
    - Upload the exact same PDF again → returns `409 Conflict` citing the existing `document_id`.
 4. **Upload Size Limit:**
    - Set `MAX_UPLOAD_SIZE_MB=1` in `.env`, restart Uvicorn, and upload a larger PDF → streaming aborts immediately with `413 Content Too Large`. (Restore `MAX_UPLOAD_SIZE_MB=250` afterward.)
-5. **Scanned PDF Handling:**
-   - Upload an image-only scanned PDF → returns `422 Unprocessable Content` stating how many pages had no extractable text and that **OCR is required**.
+5. **Scanned & Mixed PDF OCR Fallback:**
+   - Upload a scanned or mixed PDF → pages without native text are automatically rendered one at a time at `OCR_DPI=200` and processed with Tesseract OCR (`eng`).
+   - Check the response fields `native_text_pages`, `ocr_pages`, `failed_pages`, `partial_indexing`, `total_extracted_characters`, `total_chunks`, and `total_embeddings`.
+   - When ready to index all 239 pages of `Oven-docs.pdf`, delete the 3-page partial entry (`DELETE /documents/{document_id}`) and re-upload with `max_pages=0` (or `MAX_PAGES_TO_PROCESS=0` in `.env`).
 6. **Semantic Retrieval with Shared Model (`POST /chat/retrieve`):**
    - Send `{"question": "How do I preheat or operate the oven?", "top_k": 3}`.
    - Inspect `embedding_model` (`all-MiniLM-L6-v2`) and `results[]`: verify `document_id`, `document`, `page`, `chunk_id`, `relevance_score`, and `content`.

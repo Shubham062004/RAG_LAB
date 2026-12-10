@@ -100,6 +100,8 @@ def chunk_extracted_pages(
                         "filename": extraction.filename,
                         "file_hash": file_hash,
                         "page": page.page_number,
+                        "page_number": page.page_number,
+                        "extraction_method": page.extraction_method,
                         "chunk_id": chunk_id,
                         "chunk_index": global_chunk_index,
                     },

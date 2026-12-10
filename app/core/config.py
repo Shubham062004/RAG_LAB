@@ -29,8 +29,18 @@ class Settings(BaseSettings):
 
     # PDF extraction & chunking settings
     MIN_PAGE_TEXT_CHARS: int = Field(default=20, ge=1)
+    MAX_PAGES_TO_PROCESS: int = Field(
+        default=3,
+        ge=0,
+        description="Maximum pages to process per PDF (0 = process all pages).",
+    )
     CHUNK_SIZE: int = Field(default=1000, ge=100)
     CHUNK_OVERLAP: int = Field(default=200, ge=0)
+
+    # OCR fallback settings (Tesseract)
+    TESSERACT_CMD: str = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    OCR_LANGUAGE: str = "eng"
+    OCR_DPI: int = Field(default=200, ge=72, le=600)
 
     # Embedding settings (shared between document indexing and query retrieval)
     EMBEDDING_MODEL_NAME: str = "all-MiniLM-L6-v2"

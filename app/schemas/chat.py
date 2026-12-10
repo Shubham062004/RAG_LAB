@@ -23,6 +23,7 @@ class SourceChunk(BaseModel):
     document_id: str
     document: str
     page: int
+    extraction_method: str = "native"
     chunk_id: str
     relevance_score: float
     content: str
